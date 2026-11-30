@@ -100,11 +100,27 @@ const INTENT_REGRESSION_TABLE = [
   ['generate a video about cats', 'text2video', '0.9.3'],
   ['generate an image of a sunset', 'text2image', '0.9.3'],
   ['做一段视频', 'text2video', '0.9.3'],
+  // 0.9.4 新增三条反例：引号标题 / 否定动作 / 先分析再生成（交付物是海报）
+  ['不要识别图片，只生成一张海报', 'text2image', '0.9.4'],
+  ['生成一张标题为“看图识字”的儿童教育海报', 'text2image', '0.9.4'],
+  ['先分析这张图的构图，再生成一张同风格海报', 'text2image', '0.9.4'],
 ];
-test('C01 review 093: 历轮意图正反例全表（动作词优先，名词中性）', () => {
+test('C01 review 093/094: 历轮意图正反例全表（隔离非命令语境，名词中性）', () => {
   for (const [q, want, round] of INTENT_REGRESSION_TABLE) {
     assert.equal(parseRecommendIntent(q).purpose, want, `[${round}] ${q}`);
   }
+});
+
+// ---------- 复核 0.9.4 #3：多阶段需求显式标记，不静默归成看图 ----------
+test('C01 review 094: 先理解后创作标记 multi_stage 并保留顺序词', () => {
+  const p = parseRecommendIntent('先分析这张图的构图，再生成一张同风格海报');
+  assert.equal(p.purpose, 'text2image');
+  assert.equal(p.multi_stage, true);
+  assert.ok(p.stage_sequence.includes('先') && p.stage_sequence.includes('再'));
+  // 纯看图不应被标成多阶段
+  const v = parseRecommendIntent('请看图，告诉我海报上写了什么');
+  assert.equal(v.purpose, 'vision');
+  assert.equal(v.multi_stage, false);
 });
 
 // ---------- 复核 0.9.3 #5：pinned 模式不再返回空候选 ----------
@@ -127,6 +143,31 @@ test('C01 review 093: pinnedModel 不可用时明确给出原因，不伪装成�
   assert.ok(r.pinned.reasons.length >= 1);
   for (const t of Object.values(r.tiers)) assert.equal(t.models.length, 0);
   assert.match(r.note, /不可用/);
+});
+
+// ---------- 复核 0.9.4 #2：pinned 下账号可用 ≠ 满足本次需求 ----------
+test('C01 review 094: pinned 可用但 requirements 不满足时单列校验结果，不自动换模型', () => {
+  const opts = { catalog: cat, requirements: { duration_s: 999 } };
+  const auto = recommendModels('低成本生成视频', null, opts);
+  const pinned = recommendModels('低成本生成视频', null, { ...opts, pinnedModel: 'wan3.0-video' });
+  // auto 全排除；pinned 仍保留指定模型（不自动换）
+  assert.equal(auto.recommended.models.length, 0);
+  assert.equal(pinned.pinned.available, true, '账号/目录仍可用');
+  assert.equal(pinned.recommended.models[0].id, 'wan3.0-video');
+  // 但需求校验单列，明确不满足且给出原因
+  assert.equal(pinned.pinned.requirements_check.ok, false);
+  assert.ok(pinned.pinned.requirements_check.unmatched.some((u) => u.field === 'duration_s'));
+  assert.equal(pinned.recommended.models[0].requirements_ok, false);
+  assert.match(pinned.note, /不满足本次附加要求/);
+});
+
+test('C01 review 094: pinned 且 requirements 满足时 requirements_ok=true', () => {
+  const r = recommendModels('生成视频', null, {
+    catalog: cat, requirements: { duration_s: 5 }, pinnedModel: 'wan3.0-video',
+  });
+  assert.equal(r.pinned.available, true);
+  assert.equal(r.pinned.requirements_check.ok, true);
+  assert.equal(r.recommended.models[0].requirements_ok, true);
 });
 
 // ---------- R4：不猜、只用 documented/verified ----------

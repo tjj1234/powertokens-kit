@@ -470,22 +470,100 @@ const C01_PURPOSE_HINTS = [
   ['general', ['通用', '一般', 'general']],
 ];
 
-// 0.9.3 三层判定：显式理解动作 > 显式创作动作 > 中性名词 > 其它用途。
-function _c01DetectPurpose(low) {
-  // 1) 显式理解动作优先：被讨论对象里有「海报/图片/画面」也不改判。
-  if (C01_UNDERSTAND_HINTS.some((h) => low.includes(h))) return 'vision';
-  // 2) 显式创作动作：按交付物定类型。
-  for (const [p, hints] of C01_CREATION_HINTS) {
-    if (hints.some((h) => low.includes(h))) return p;
+// 复核 0.9.4 #3：「隔离 → 识别 → 决策」三段式，彻底替代整组关键词前后对调。
+// 三次横跳（0.9.1 理解前置 / 0.9.2 创作前置 / 0.9.3 显式动作前置）都在调优先级，
+// 修 A 坏 B。根因：理解词出现在「引号标题」「被否定的动作」里时并不代表用户要看图。
+// 现在先把这两类非命令语境隔离，再在「有效文本」上识别动作与交付物。
+// 否定词：紧跟其后的理解动作是「不要做的事」，不算理解意图。
+const C01_NEGATION_HINTS = [
+  '不要', '不用', '不', '别', '无需', '不需', '非', 'no ', 'not ', "don't ", 'do not ',
+];
+// 引号/书名号内的内容视为「标题或被讨论对象」，不参与理解动作识别。
+const C01_QUOTE_MARKS = [
+  ['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』'], ['《', '》'], ['"', '"'],
+];
+// 多阶段连接词：「先分析…再生成」= 真实的两阶段需求，不应被静默归成单一看图类。
+const C01_STAGE_SEQUENCE_HINTS = ['先', '再', '然后', '接着', '之后', 'then', 'after', 'first'];
+
+/** 把引号内的字符替换为空格（保留长度），使引号标题里的理解词不参与匹配。 */
+function _c01MaskQuoted(low) {
+  const chars = Array.from(low);
+  for (const [open, close] of C01_QUOTE_MARKS) {
+    let inside = false;
+    for (let i = 0; i < chars.length; i++) {
+      if (!inside && chars[i] === open) { inside = true; chars[i] = ' '; continue; }
+      if (inside) {
+        if (chars[i] === close) inside = false;
+        chars[i] = ' ';
+      }
+    }
   }
-  // 3) 无任何显式动作时，交付物名词作为弱信号。
+  return chars.join('');
+}
+
+/** 判断理解词出现位置是否被紧邻的否定词修饰（如「不要识别图片」）。 */
+function _c01IsNegated(text, idx) {
+  const window = text.slice(Math.max(0, idx - 10), idx);
+  return C01_NEGATION_HINTS.some((neg) => window.endsWith(neg));
+}
+
+/**
+ * 在「有效文本」上收集理解动作命中，返回 {hits:[...], negated:[...]}。
+ * 每个理解词逐处检查是否被否定；引号内容已在调用前被遮蔽。
+ */
+function _c01UnderstandSignals(masked) {
+  const hits = [];
+  const negated = [];
+  for (const h of C01_UNDERSTAND_HINTS) {
+    let from = 0;
+    while (from <= masked.length - h.length) {
+      const idx = masked.indexOf(h, from);
+      if (idx < 0) break;
+      if (_c01IsNegated(masked, idx)) negated.push(h);
+      else hits.push(h);
+      from = idx + h.length;
+    }
+  }
+  return { hits, negated };
+}
+
+/**
+ * 0.9.4 三段式判定。返回 { purpose, multi_stage, stage_sequence }：
+ * - purpose 仍是单一主用途（兼容旧调用方）：有创作交付物时以创作为准，纯看图才是 vision。
+ * - multi_stage=true 表示「先理解后创作」的两阶段需求，stage_sequence 列出顺序词供审计。
+ */
+function _c01DetectPurpose(low) {
+  const masked = _c01MaskQuoted(low);
+  const understand = _c01UnderstandSignals(masked);
+  const seq = C01_STAGE_SEQUENCE_HINTS.filter((h) => masked.includes(h));
+  const hasSequence = seq.length > 0;
+
+  // 创作动作：按交付物定类型。
+  let creation = null;
+  for (const [p, hints] of C01_CREATION_HINTS) {
+    if (hints.some((h) => masked.includes(h))) { creation = p; break; }
+  }
+
+  // 有效理解动作（引号已隔离、否定已剔除）。
+  const hasUnderstand = understand.hits.length > 0;
+
+  // 决策：
+  // 1) 多阶段（先理解 + 后创作）：主用途取最终创作交付物，并标记 multi_stage。
+  // 2) 纯理解（无创作）：vision。
+  // 3) 纯创作：创作类型。
+  // 4) 无显式动作：中性名词 > 其它用途。
+  if (hasUnderstand && creation && hasSequence) {
+    return { purpose: creation, multi_stage: true, stage_sequence: seq };
+  }
+  if (hasUnderstand) return { purpose: 'vision', multi_stage: false, stage_sequence: seq };
+  if (creation) return { purpose: creation, multi_stage: false, stage_sequence: seq };
   for (const [p, hints] of C01_DELIVERABLE_HINTS) {
-    if (hints.some((h) => low.includes(h))) return p;
+    if (hints.some((h) => masked.includes(h))) return { purpose: p, multi_stage: false, stage_sequence: seq };
   }
   for (const [p, hints] of C01_PURPOSE_HINTS) {
-    if (hints.some((h) => low.includes(h))) return p;
+    if (hints.some((h) => masked.includes(h))) return { purpose: p, multi_stage: false, stage_sequence: seq };
   }
-  return null;
+  return { purpose: null, multi_stage: false, stage_sequence: seq };
 }
 const C01_STRATEGY_HINTS = [
   ['cost', ['便宜', '省钱', '低成本', '成本优先', '划算', '性价比', 'cheap', 'cost', 'budget', 'affordable', 'inexpensive']],
@@ -499,9 +577,15 @@ function parseRecommendIntent(intent, opts = {}) {
   let purpose = opts.purpose || null;
   let strategy = opts.strategy || null;
   let from = 'option';
+  let multiStage = false;
+  let stageSequence = [];
   if (!purpose) {
-    // 复核 0.9.3 #1：三层判定（显式动作 > 中性名词），替代旧的整组前后对调
-    purpose = _c01DetectPurpose(low);
+    // 复核 0.9.4 #3：三段式判定（隔离非命令语境 → 识别动作 → 决策），
+    // 返回 {purpose, multi_stage, stage_sequence}；purpose 仍是单一主用途，向后兼容。
+    const det = _c01DetectPurpose(low);
+    purpose = det.purpose;
+    multiStage = Boolean(det.multi_stage);
+    stageSequence = det.stage_sequence || [];
     if (purpose) from = 'intent';
   }
   let strategyFrom = 'option';
@@ -524,6 +608,9 @@ function parseRecommendIntent(intent, opts = {}) {
     purpose_from: from,
     strategy_from: strategyFrom,
     detected_strategies: detected,
+    // 0.9.4：多阶段需求（先理解后创作）显式标记，不静默归成单一看图类。
+    multi_stage: multiStage,
+    stage_sequence: stageSequence,
   };
 }
 
@@ -614,6 +701,23 @@ function recommendModels(intent, keyModels, opts = {}) {
     checks: base.checks || {},
     note: base.note || null,
   } : null;
+  // 复核 0.9.4 #2：pinned 下 selectCandidates 只判「账号/目录可用性」，不判 requirements。
+  // 在推荐封装（C01 新增区）里单独补做需求校验，复用只读红线函数 _matchMediaRequirements，
+  // 不修改冻结的 selectCandidates。available=账号可用；requirements_ok=本次需求满足，两者分开。
+  // 需求不满足时仍保留指定模型（pinned 语义：不自动换），但给出具体原因交给用户决定。
+  let pinnedReqCheck = null;
+  if (pinnedMeta) {
+    const req = (opts && opts.requirements && typeof opts.requirements === 'object'
+      && Object.keys(opts.requirements).length) ? opts.requirements : null;
+    if (req) {
+      const match = _matchMediaRequirements(cat.models[pinnedMeta.pinned], req);
+      pinnedReqCheck = {
+        requirements: req,
+        ok: Boolean(match.ok),
+        unmatched: match.unmatched || [],
+      };
+    }
+  }
   const candidates = Array.isArray(base.candidates)
     ? base.candidates
     : (pinnedMeta && pinnedMeta.available && base.candidate
@@ -682,6 +786,22 @@ function recommendModels(intent, keyModels, opts = {}) {
       result.note = '用户指定的模型不可用；pinned 模式不自动换模型，交给用户选择（见 pinned.reasons）。';
     } else {
       result.note = '用户已指定模型且可用；pinned 模式不比较其它模型，三档均只含该模型。';
+    }
+    // 复核 0.9.4 #2：账号可用 ≠ 满足本次需求。单列 requirements_check，
+    // 并在三档模型上标记 requirements_ok，明确告诉用户「可用但不满足附加条件」。
+    if (pinnedReqCheck) {
+      pinnedMeta.requirements_check = pinnedReqCheck;
+      if (!pinnedReqCheck.ok) {
+        const fields = pinnedReqCheck.unmatched.map((u) => u.field + '=' + JSON.stringify(u.value)).join(', ');
+        result.note += ` 账号可用，但不满足本次附加要求（${fields}）；pinned 模式不自动换模型，请自行确认是否继续（见 pinned.requirements_check.unmatched）。`;
+        for (const t of Object.values(result.tiers)) {
+          for (const m of t.models) m.requirements_ok = false;
+        }
+      } else {
+        for (const t of Object.values(result.tiers)) {
+          for (const m of t.models) m.requirements_ok = true;
+        }
+      }
     }
   }
   return result;

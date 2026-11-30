@@ -1512,9 +1512,13 @@ def generate_image(key, model, args, timeout):
         sys.stderr.write(f"[warn] 响应未含 data[].url / data[].b64_json：{json.dumps(resp, ensure_ascii=False)[:300]}\n")
     outputs = []
     failed_urls = []   # 复核 0.9.2 #2：逐个记录下载失败的链接，供部分失败判定与补下载
+    # 复核 0.9.4 #4：目录只在真正要落盘时创建。
+    # 旧代码「有产物就 mkdir」，导致纯 URL + --no_download（本该只交付链接）也依赖目录
+    # 写入权限：目录创建失败时链接已拿到却抛异常。现在 out_dir 只用于拼默认文件名，
+    # Base64 落盘和 download_binary 各自在写文件前才 mkdir；纯 URL + no_download 完全
+    # 不碰文件系统。
+    out_dir = Path(args.output).resolve().parent if args.output else (SCRIPT_DIR / "out")
     if urls:
-        out_dir = Path(args.output).resolve().parent if args.output else (SCRIPT_DIR / "out")
-        out_dir.mkdir(parents=True, exist_ok=True)
         for i, item in enumerate(deliverables):
             url = item["src"]
             b64 = item["b64"]
@@ -1528,22 +1532,44 @@ def generate_image(key, model, args, timeout):
                 explicit_output = bool(args.output)
                 try:
                     payload = str(b64).split(",", 1)[1] if str(b64).strip().startswith("data:") else str(b64)
-                    blob = base64.b64decode(payload)
-                    Path(fname).write_bytes(blob)
-                    real_ext = detect_file_extension(path=fname, default=Path(fname).suffix or ".png")
-                    suffix_mismatch = real_ext and Path(fname).suffix.lower() != real_ext.lower()
-                    if not explicit_output and suffix_mismatch:
-                        renamed = str(Path(fname).with_suffix(real_ext))
-                        try:
-                            os.replace(fname, renamed)
-                            fname = renamed
-                        except OSError:
-                            pass
+                    # 复核 0.9.4 #1：validate=True 严格校验 base64——默认模式会静默丢弃
+                    # 非法字符，把「!!!!」解成 0 字节、把损坏串解成残缺文件仍报成功。
+                    blob = base64.b64decode(payload, validate=True)
+                    if not blob:
+                        raise ApiError(0, "base64 解码结果为空")
+                    # 内容嗅探：拒绝 HTML/JSON 错误正文；再用魔数确认是真实图片格式。
+                    # 与 download_binary 的完整性校验同口径，避免把错误正文存成 .png。
+                    probe = blob.lstrip()[:512].lower()
+                    if probe.startswith(b"<") and (b"<html" in probe[:200] or b"<!doctype" in probe[:200]):
+                        raise ApiError(0, "base64 内容是 HTML 错误页而非图片")
+                    if probe[:1] in (b"{", b"["):
+                        raise ApiError(0, "base64 内容是 JSON 错误正文而非图片")
+                    real_ext = detect_file_extension(head=blob[:16], default="")
+                    if not real_ext:
+                        raise ApiError(0, "base64 内容不是可识别的图片格式（无图片魔数）")
+                    # 默认命名按真实魔数定后缀；显式 -o 尊重用户后缀（不匹配时下方告警）。
+                    if not explicit_output and Path(fname).suffix.lower() != real_ext.lower():
+                        fname = str(Path(fname).with_suffix(real_ext))
+                    # 原子落盘：先写同目录 .part，成功后 replace；失败绝不留残缺目标文件。
+                    tmp = str(fname) + ".part"
+                    Path(fname).parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        with open(tmp, "wb") as f:
+                            f.write(blob)
+                        os.replace(tmp, fname)
+                    finally:
+                        if os.path.exists(tmp):
+                            try:
+                                os.remove(tmp)
+                            except OSError:
+                                pass
+                    if explicit_output and Path(fname).suffix.lower() != real_ext.lower():
+                        sys.stderr.write(f"[warn] 指定后缀与产物真实格式 {real_ext} 不符（已按 -o 保留原名）：{fname}\n")
                     outputs.append(fname)
                     sys.stderr.write(f"[download] 已保存（base64 解码）：{fname}\n")
                 except Exception as e:
                     failed_urls.append(url)
-                    sys.stderr.write(f"[warn] 第 {i+1} 张 base64 解码落盘失败：{e}\n")
+                    sys.stderr.write(f"[warn] 第 {i+1} 张 base64 解码落盘失败（链接仍可用）：{e}\n")
                 continue
             # URL 项：尊重 no_download
             if args.no_download:

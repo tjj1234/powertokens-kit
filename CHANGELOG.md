@@ -6,6 +6,24 @@
 
 ---
 
+## 0.9.4 — 2026-11-30 · 0.9.3 离线复核 4 项修复（Base64 校验 / pinned 需求校验 / 意图范式 / no_download）
+
+**来源**：同事《PowerTokens Kit 0.9.3 扩大复核报告》——确认 0.9.3 五项实质修复有效，但扩大检查发现 4 项遗漏/回归。**北极星锁定 0.9.0，本版仍不要求换锁：所有修复落在 Python 侧 + Node C01 新增函数区，北极星锁的六函数及其 12 个传递辅助函数、非 C01 区整体、account-client 五方法、catalog 三模型字段与整个 catalog、包结构全部零改动。**
+
+**修复清单（4 项）**：
+1. **Base64 异常内容校验 + 原子落盘（#1，最高优先）**：0.9.3 新增的 Base64 分支用 `b64decode` 默认模式，会静默丢弃非法字符——`!!!!` 解成 0 字节、JSON 错误正文编码后当图片保存，仍报 `ok:true`。现改为 `validate=True` 严格校验；解码后查非空、拒绝 HTML/JSON 错误正文、用魔数确认真实图片格式；先写同目录 `.part` 再 `os.replace` 原子落盘，失败不残留残缺文件/ACCESS 目标。任一张无效即计入 `download_failed_urls`、状态 `partial`、退出码 3，正常 PNG / 多张 / URL+Base64 混合仍通过。
+2. **pinned 下校验 requirements（#2）**：`selectCandidates` 的 pinned 分支只判账号/目录可用性、不判 requirements，0.9.3 推荐封装直接接纳导致 999 秒需求下仍把 wan3.0-video 标为可用。现**不改冻结的 `selectCandidates`**，在推荐封装里复用只读 `_matchMediaRequirements` 单独校验：新增 `pinned.requirements_check`（含 ok / unmatched 具体项），三档模型加 `requirements_ok`，注意文案点明「账号可用但不满足本次需求」；pinned 语义不变——不自动换模型，交给用户决定。
+3. **意图判定范式重构（#3）**：0.9.1/0.9.2/0.9.3 三次都在调整「整组关键词谁先谁后」，修 A 坏 B。本次改为「隔离 → 识别 → 决策」三段式：先用引号/书名号遮蔽把标题内容（如「看图识字」）隔离、用否定词窗口识别「不要识别图片」这类被否定的理解动作，再在有效文本上识别创作/理解动作；「先分析…再生成」这类多阶段需求以最终创作交付物为主用途并显式标记 `multi_stage=true` + `stage_sequence`，不再静默归成看图。历轮全部正反例与本次两条新增反例合入同一张回归表。
+4. **no_download 不再依赖目录写入（#4）**：0.9.3 把目录创建从「需要下载时」提前到「有产物时」，导致纯 URL + `--no-download` 也先 mkdir，目录不可写时链接已拿到却抛异常。现 `out_dir` 只用于拼默认文件名，Base64 落盘与 `download_binary` 各自在真正写文件前才 mkdir；纯 URL + no_download 完全不碰文件系统，0.9.2 行为回归。
+
+**验收（守门）**：
+1. **北极星红线**：31 项基线（6 函数 + 12 传递辅助函数 + 非C01区整体 + account-client 五方法 + 3 模型字段 + 4 包结构项）对齐 0.9.0（f73b630）逐字节 **全 NONE**。
+2. **旧调用差分**：显式取 0.9.0 基准，**21/21 OLD==NEW，mismatches=0**。
+3. **全量测试**：Python **386/386**、Node **105/105**、validate_catalog 全过；复核包 4 类失败场景全部复现→转绿；全程离线 mock、0 次真实生成调用、0 费用。
+4. **SHA-256**：tgz 与包内 catalog 见本版 Release 资产（catalog 沿用 0.9.0 `fcfce6f0f5ac31a188fa12239ef47ecbb46e233618ff2d33d4f3baa9cc7f2687`，本版未改 catalog）。
+
+---
+
 ## 0.9.3 — 2026-11-25 · 扩大复核 5 项修复（意图重构 / 估价对齐收尾 / Base64 / 网关 seed / pinned 推荐）
 
 **来源**：同事 11-25《PowerTokens Kit 0.9.2 扩大复核报告》（第三轮）——确认 0.9.2 的 Seedance 入口、部分下载、账户码、strict-params 等修复有效且前两轮未退化，但复现了 1 个本版新回归（意图判定）、1 个未闭环项（估价对齐）与 3 个扩大检查新增发现。**北极星锁定 0.9.0，本版仍不要求换锁：所有修复落在 Python 侧 + Node C01 新增函数区，北极星锁的六函数及其 12 个传递辅助函数、account-client 五方法、catalog 三模型字段与整个 catalog、包结构全部零改动。**
